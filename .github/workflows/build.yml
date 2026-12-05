@@ -1,0 +1,48 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Arrange project
+        run: |
+          mkdir -p app/src/main/java/com/hydra/fireguard
+          cp MainActivity.java app/src/main/java/com/hydra/fireguard/MainActivity.java
+          cp AndroidManifest.xml app/src/main/AndroidManifest.xml
+          cp app.gradle app/build.gradle
+          cp root.gradle build.gradle
+          mkdir -p ~/.android
+          cp debug.keystore ~/.android/debug.keystore
+          mkdir -p app/src/main/res/mipmap-anydpi-v26 app/src/main/res/mipmap-xxxhdpi
+          cp ic_launcher.xml app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          cp ic_launcher_foreground.png app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        run: gradle --no-daemon assembleDebug
+
+      - name: Publish APK as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk FireGuard.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest FireGuard.apk --target "$GITHUB_SHA" --title "FireGuard APK" --notes "Latest build"
