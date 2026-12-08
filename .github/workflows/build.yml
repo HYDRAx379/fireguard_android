@@ -18,6 +18,10 @@ jobs:
         run: |
           mkdir -p app/src/main/java/com/hydra/fireguard
           cp MainActivity.java app/src/main/java/com/hydra/fireguard/MainActivity.java
+          cp DnsForwarder.java app/src/main/java/com/hydra/fireguard/DnsForwarder.java
+          cp FireGuardVpnService.java app/src/main/java/com/hydra/fireguard/FireGuardVpnService.java
+          mkdir -p app/src/main/assets
+          cp bg.jpg app/src/main/assets/bg.jpg
           cp AndroidManifest.xml app/src/main/AndroidManifest.xml
           cp app.gradle app/build.gradle
           cp root.gradle build.gradle
