@@ -4,10 +4,13 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
+import android.net.VpnService;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
@@ -15,6 +18,7 @@ import android.webkit.JsResult;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -24,12 +28,15 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -38,22 +45,43 @@ import java.util.concurrent.Future;
 public class MainActivity extends Activity {
 
     private static final String SITE = "https://fireguard.110-amirhossein-rezaie.workers.dev/";
+    private static final String BG_URL = "https://hydrax379.github.io/FireGuard/bg.jpg";   // served from the app itself (assets/bg.jpg)
     private static final int DNS_PORT = 53;
-    private static final int TIMEOUT_MS = 1500;
+    private static final int TIMEOUT_MS = 1200;
+    private static final int REQ_VPN = 77;
+    private static final int COLOR_BG = 0xFF0B0C14;
 
     private WebView web;
+    private String[] pendingDns;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        // dark from the very first frame (no white flash)
+        getWindow().setBackgroundDrawable(new ColorDrawable(COLOR_BG));
+        getWindow().setStatusBarColor(COLOR_BG);
+        getWindow().setNavigationBarColor(COLOR_BG);
+
         web = new WebView(this);
+        web.setBackgroundColor(COLOR_BG);
+        web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         setContentView(web);
 
+        WebView.setWebContentsDebuggingEnabled(false);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        settings.setSafeBrowsingEnabled(false);          // we only open our own site; skips a check on every page load
+        settings.setOffscreenPreRaster(true);            // pre-draw content outside the screen for smoother scrolling
+        settings.setSaveFormData(false);
+        settings.setSupportZoom(false);
+        settings.setBuiltInZoomControls(false);
+        settings.setTextZoom(100);
+        settings.setMediaPlaybackRequiresUserGesture(true);
 
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);
@@ -74,6 +102,29 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) {
                 }
                 return true;
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                // the page asks for its background picture on GitHub; hand it over from the APK instantly instead
+                if (BG_URL.equals(request.getUrl().toString())) {
+                    try {
+                        InputStream in = getAssets().open("bg.jpg");
+                        WebResourceResponse response = new WebResourceResponse("image/jpeg", null, in);
+                        Map<String, String> headers = new HashMap<>();
+                        headers.put("Cache-Control", "max-age=31536000");
+                        response.setResponseHeaders(headers);
+                        return response;
+                    } catch (Exception e) {
+                        return null;   // asset missing: the normal network request is used
+                    }
+                }
+                return null;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                pushVpnState(FireGuardVpnService.isRunning());
             }
 
             @Override
@@ -127,7 +178,31 @@ public class MainActivity extends Activity {
             }
         });
 
+        FireGuardVpnService.setListener(new FireGuardVpnService.Listener() {
+            @Override
+            public void onVpnState(final boolean running) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        pushVpnState(running);
+                    }
+                });
+            }
+        });
+
         web.loadUrl(SITE);
+    }
+
+    @Override
+    protected void onPause() {
+        CookieManager.getInstance().flush();   // keeps the login after the app is closed
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        FireGuardVpnService.setListener(null);
+        super.onDestroy();
     }
 
     @Override
@@ -138,6 +213,72 @@ public class MainActivity extends Activity {
             super.onBackPressed();
         }
     }
+
+    // ------------------------------------------------------------------ VPN
+
+    private void pushVpnState(boolean on) {
+        if (web != null) {
+            web.evaluateJavascript("window.__onVpn&&window.__onVpn(" + (on ? "true" : "false") + ")", null);
+        }
+    }
+
+    private void requestVpn(String dnsJson) {
+        String[] dns = parseDns(dnsJson);
+        if (dns.length == 0) {
+            Toast.makeText(this, "No DNS servers to use", Toast.LENGTH_LONG).show();
+            pushVpnState(false);
+            return;
+        }
+        Intent prepare = VpnService.prepare(this);   // non-null the first time: Android asks the user to allow it
+        if (prepare != null) {
+            pendingDns = dns;
+            try {
+                startActivityForResult(prepare, REQ_VPN);
+            } catch (Exception e) {
+                pushVpnState(false);
+            }
+        } else {
+            launchVpn(dns);
+        }
+    }
+
+    private void launchVpn(String[] dns) {
+        Intent intent = new Intent(this, FireGuardVpnService.class);
+        intent.putExtra(FireGuardVpnService.EXTRA_DNS, dns);
+        startService(intent);
+    }
+
+    private static String[] parseDns(String json) {
+        List<String> out = new ArrayList<>();
+        try {
+            JSONArray arr = new JSONArray(json);
+            for (int i = 0; i < arr.length() && out.size() < 6; i++) {
+                String s = arr.getString(i);
+                if (s.matches("\\d{1,3}(\\.\\d{1,3}){3}")) {
+                    out.add(s);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out.toArray(new String[0]);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_VPN) {
+            if (resultCode == RESULT_OK && pendingDns != null) {
+                launchVpn(pendingDns);
+            } else {
+                Toast.makeText(this, "VPN permission was not granted", Toast.LENGTH_LONG).show();
+                pushVpnState(false);
+            }
+            pendingDns = null;
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    // ------------------------------------------------------------------ bridge for the web page
 
     /** Methods the web page can call (window.AndroidPing.*). */
     private class Bridge {
@@ -176,6 +317,34 @@ public class MainActivity extends Activity {
                             .show();
                 }
             });
+        }
+
+        /** Starts the local DNS VPN with the given IPv4 resolvers (JSON array of strings). */
+        @JavascriptInterface
+        public void startVpn(final String dnsJson) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    requestVpn(dnsJson);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void stopVpn() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Intent intent = new Intent(MainActivity.this, FireGuardVpnService.class);
+                    intent.setAction(FireGuardVpnService.ACTION_STOP);
+                    startService(intent);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public boolean vpnRunning() {
+            return FireGuardVpnService.isRunning();
         }
     }
 
