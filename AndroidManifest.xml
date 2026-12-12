@@ -3,6 +3,12 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- lets the app see the game apps named in IncludedApplications (needed on Android 11+) -->
+    <queries>
+        <package android:name="com.tencent.ig" />
+        <package android:name="com.google.android.play.games" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:hardwareAccelerated="true"
@@ -27,15 +33,7 @@
             </intent-filter>
         </activity>
 
-        <!-- local DNS-only VPN -->
-        <service
-            android:name=".FireGuardVpnService"
-            android:exported="true"
-            android:permission="android.permission.BIND_VPN_SERVICE">
-            <intent-filter>
-                <action android:name="android.net.VpnService" />
-            </intent-filter>
-        </service>
+        <!-- the VPN service itself comes from the WireGuard library and is merged in automatically -->
 
     </application>
 </manifest>

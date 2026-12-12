@@ -10,6 +10,7 @@ import android.net.VpnService;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
@@ -25,14 +26,20 @@ import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.Toast;
 
+import com.wireguard.android.backend.GoBackend;
+import com.wireguard.android.backend.Tunnel;
+import com.wireguard.config.Config;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -52,7 +59,29 @@ public class MainActivity extends Activity {
     private static final int COLOR_BG = 0xFF0B0C14;
 
     private WebView web;
-    private String[] pendingDns;
+
+    // ---- VPN (the real WireGuard engine, same one the WireGuard app uses)
+    private GoBackend backend;
+    private volatile boolean vpnUp = false;
+    private String pendingConfig;
+
+    private final Tunnel tunnel = new Tunnel() {
+        @Override
+        public String getName() {
+            return "fireguard";
+        }
+
+        @Override
+        public void onStateChange(Tunnel.State newState) {
+            vpnUp = (newState == Tunnel.State.UP);
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    pushVpnState(vpnUp);
+                }
+            });
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -124,7 +153,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                pushVpnState(FireGuardVpnService.isRunning());
+                pushVpnState(vpnUp);
             }
 
             @Override
@@ -178,18 +207,6 @@ public class MainActivity extends Activity {
             }
         });
 
-        FireGuardVpnService.setListener(new FireGuardVpnService.Listener() {
-            @Override
-            public void onVpnState(final boolean running) {
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        pushVpnState(running);
-                    }
-                });
-            }
-        });
-
         web.loadUrl(SITE);
     }
 
@@ -197,12 +214,6 @@ public class MainActivity extends Activity {
     protected void onPause() {
         CookieManager.getInstance().flush();   // keeps the login after the app is closed
         super.onPause();
-    }
-
-    @Override
-    protected void onDestroy() {
-        FireGuardVpnService.setListener(null);
-        super.onDestroy();
     }
 
     @Override
@@ -222,57 +233,118 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void requestVpn(String dnsJson) {
-        String[] dns = parseDns(dnsJson);
-        if (dns.length == 0) {
-            Toast.makeText(this, "No DNS servers to use", Toast.LENGTH_LONG).show();
+    private synchronized GoBackend getBackend() {
+        if (backend == null) {
+            backend = new GoBackend(getApplicationContext());
+        }
+        return backend;
+    }
+
+    /** Asks Android for the VPN permission the first time, then brings the tunnel up with the config text. */
+    private void requestVpn(String configText) {
+        if (configText == null || configText.trim().isEmpty()) {
+            Toast.makeText(this, "No config to connect with", Toast.LENGTH_LONG).show();
             pushVpnState(false);
             return;
         }
         Intent prepare = VpnService.prepare(this);   // non-null the first time: Android asks the user to allow it
         if (prepare != null) {
-            pendingDns = dns;
+            pendingConfig = configText;
             try {
                 startActivityForResult(prepare, REQ_VPN);
             } catch (Exception e) {
                 pushVpnState(false);
             }
         } else {
-            launchVpn(dns);
+            tunnelUp(configText);
         }
     }
 
-    private void launchVpn(String[] dns) {
-        Intent intent = new Intent(this, FireGuardVpnService.class);
-        intent.putExtra(FireGuardVpnService.EXTRA_DNS, dns);
-        startService(intent);
-    }
-
-    private static String[] parseDns(String json) {
-        List<String> out = new ArrayList<>();
-        try {
-            JSONArray arr = new JSONArray(json);
-            for (int i = 0; i < arr.length() && out.size() < 6; i++) {
-                String s = arr.getString(i);
-                if (s.matches("\\d{1,3}(\\.\\d{1,3}){3}")) {
-                    out.add(s);
-                }
+    /**
+     * IncludedApplications lists the apps that use the VPN. Android refuses a package that is not installed,
+     * so keep only the installed ones; if none is installed the line is dropped and the VPN applies to all apps.
+     */
+    private String keepInstalledApps(String configText) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?m)^IncludedApplications\\s*=\\s*(.*)$").matcher(configText);
+        if (!m.find()) {
+            return configText;
+        }
+        List<String> keep = new ArrayList<>();
+        for (String pkg : m.group(1).split(",")) {
+            String name = pkg.trim();
+            if (name.isEmpty()) {
+                continue;
             }
-        } catch (Exception ignored) {
+            try {
+                getPackageManager().getPackageInfo(name, 0);
+                keep.add(name);
+            } catch (Exception ignored) {
+            }
         }
-        return out.toArray(new String[0]);
+        if (keep.isEmpty()) {
+            Toast.makeText(this, "The game apps are not installed: the VPN will apply to all apps", Toast.LENGTH_LONG).show();
+        }
+        String line = keep.isEmpty() ? "" : "IncludedApplications = " + String.join(", ", keep);
+        return configText.substring(0, m.start()) + line + configText.substring(m.end());
+    }
+
+    private void tunnelUp(String rawConfig) {
+        final String configText = keepInstalledApps(rawConfig);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Config config = Config.parse(new ByteArrayInputStream(configText.getBytes(StandardCharsets.UTF_8)));
+                    getBackend().setState(tunnel, Tunnel.State.UP, config);   // applies Address + DNS (v4 and v6) just like the WireGuard app
+                    vpnUp = true;
+                } catch (final Throwable t) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            String why = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                            Toast.makeText(MainActivity.this, "VPN failed: " + why, Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        pushVpnState(vpnUp);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void tunnelDown() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    getBackend().setState(tunnel, Tunnel.State.DOWN, null);
+                } catch (Throwable ignored) {
+                }
+                vpnUp = false;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        pushVpnState(false);
+                    }
+                });
+            }
+        }).start();
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == REQ_VPN) {
-            if (resultCode == RESULT_OK && pendingDns != null) {
-                launchVpn(pendingDns);
+            if (resultCode == RESULT_OK && pendingConfig != null) {
+                tunnelUp(pendingConfig);
             } else {
                 Toast.makeText(this, "VPN permission was not granted", Toast.LENGTH_LONG).show();
                 pushVpnState(false);
             }
-            pendingDns = null;
+            pendingConfig = null;
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
@@ -319,13 +391,13 @@ public class MainActivity extends Activity {
             });
         }
 
-        /** Starts the local DNS VPN with the given IPv4 resolvers (JSON array of strings). */
+        /** Brings the VPN up with this exact WireGuard config text (or applies it again if already up). */
         @JavascriptInterface
-        public void startVpn(final String dnsJson) {
+        public void startVpn(final String configText) {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    requestVpn(dnsJson);
+                    requestVpn(configText);
                 }
             });
         }
@@ -335,16 +407,32 @@ public class MainActivity extends Activity {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    Intent intent = new Intent(MainActivity.this, FireGuardVpnService.class);
-                    intent.setAction(FireGuardVpnService.ACTION_STOP);
-                    startService(intent);
+                    tunnelDown();
                 }
             });
         }
 
         @JavascriptInterface
         public boolean vpnRunning() {
-            return FireGuardVpnService.isRunning();
+            return vpnUp;
+        }
+
+        /** Opens Android's battery-optimisation list so the VPN is not killed in the background. */
+        @JavascriptInterface
+        public void openBatterySettings() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                    } catch (Exception e) {
+                        try {
+                            startActivity(new Intent(Settings.ACTION_SETTINGS));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            });
         }
     }
 
