@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.net.VpnService;
@@ -36,10 +37,13 @@ import org.json.JSONObject;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -57,6 +61,14 @@ public class MainActivity extends Activity {
     private static final int TIMEOUT_MS = 1200;
     private static final int REQ_VPN = 77;
     private static final int COLOR_BG = 0xFF0B0C14;
+
+    // first DNS: a 95.141.x.y address that really answers a DNS question for google.com on port 53
+    private static final int FIRST_MAX_MS = 300;           // accept only answers faster than this
+    private static final long FIRST_BUDGET_MS = 9000;      // how long one search may run
+    private static final int FIRST_BATCH = 48;             // candidates tried at the same time
+    private static final String PREFS = "fireguard";
+    private static final String KEY_FIRST = "first_dns";
+    private final SecureRandom random = new SecureRandom();
 
     private WebView web;
 
@@ -281,9 +293,6 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
         }
-        if (keep.isEmpty()) {
-            Toast.makeText(this, "The game apps are not installed: the VPN will apply to all apps", Toast.LENGTH_LONG).show();
-        }
         String line = keep.isEmpty() ? "" : "IncludedApplications = " + String.join(", ", keep);
         return configText.substring(0, m.start()) + line + configText.substring(m.end());
     }
@@ -391,6 +400,23 @@ public class MainActivity extends Activity {
             });
         }
 
+        /** Looks for a working 95.141.x.y DNS (kept on the phone and checked first next time); result goes to window.__onFirstDns. */
+        @JavascriptInterface
+        public void findFirstDns() {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final String out = searchFirstDns();
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            web.evaluateJavascript("window.__onFirstDns(" + JSONObject.quote(out) + ")", null);
+                        }
+                    });
+                }
+            }).start();
+        }
+
         /** Brings the VPN up with this exact WireGuard config text (or applies it again if already up). */
         @JavascriptInterface
         public void startVpn(final String configText) {
@@ -434,6 +460,135 @@ public class MainActivity extends Activity {
                 }
             });
         }
+    }
+
+    // ------------------------------------------------------------------ first DNS search
+
+    private static byte[] buildDnsQuery(String name, int id) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        out.write(id >> 8);
+        out.write(id & 0xFF);
+        out.write(0x01);                      // recursion desired
+        out.write(0x00);
+        out.write(0);
+        out.write(1);                         // one question
+        for (int i = 0; i < 6; i++) {
+            out.write(0);                     // no answer / authority / additional records
+        }
+        for (String label : name.split("\\.")) {
+            byte[] bytes = label.getBytes(StandardCharsets.US_ASCII);
+            out.write(bytes.length);
+            out.write(bytes, 0, bytes.length);
+        }
+        out.write(0);
+        out.write(0);
+        out.write(1);                         // type A
+        out.write(0);
+        out.write(1);                         // class IN
+        return out.toByteArray();
+    }
+
+    /** A valid answer: same id, it is a response, no error, at least one answer record. */
+    private static boolean validDnsAnswer(byte[] data, int length, int id) {
+        if (length < 12) {
+            return false;
+        }
+        int answerId = ((data[0] & 0xFF) << 8) | (data[1] & 0xFF);
+        int answers = ((data[6] & 0xFF) << 8) | (data[7] & 0xFF);
+        return answerId == id && (data[2] & 0x80) != 0 && (data[3] & 0x0F) == 0 && answers >= 1;
+    }
+
+    /** Asks ip:53 over UDP for google.com. Returns the round trip in ms (1 decimal) if a valid answer came back in time. */
+    private Double dnsQueryMs(String ip, int timeoutMs) {
+        DatagramSocket socket = null;
+        try {
+            int id = random.nextInt(65536);
+            byte[] query = buildDnsQuery("google.com", id);
+            socket = new DatagramSocket();
+            socket.setSoTimeout(timeoutMs);
+            socket.connect(InetAddress.getByName(ip), 53);
+            long start = System.nanoTime();
+            socket.send(new DatagramPacket(query, query.length));
+            byte[] buf = new byte[1500];
+            DatagramPacket reply = new DatagramPacket(buf, buf.length);
+            socket.receive(reply);
+            double ms = (System.nanoTime() - start) / 1000000.0;
+            if (validDnsAnswer(buf, reply.getLength(), id)) {
+                return Math.round(ms * 10) / 10.0;
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (socket != null) {
+                socket.close();
+            }
+        }
+    }
+
+    private static String firstJson(String address, double ms) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("address", address == null ? JSONObject.NULL : address);
+            o.put("ms", ms);
+            return o.toString();
+        } catch (Exception e) {
+            return "{\"address\":null}";
+        }
+    }
+
+    /**
+     * Same idea as the HYDRA CIP search tool: build 95.141.x.y (x 0..255, y 1..254), ask for google.com on port 53,
+     * keep the first one that answers correctly in under FIRST_MAX_MS. A found address is saved and checked first next time.
+     */
+    private String searchFirstDns() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String saved = prefs.getString(KEY_FIRST, null);
+        if (saved != null) {
+            Double ms = dnsQueryMs(saved, FIRST_MAX_MS);
+            if (ms != null) {
+                return firstJson(saved, ms);
+            }
+            prefs.edit().remove(KEY_FIRST).apply();
+        }
+        long end = System.nanoTime() + FIRST_BUDGET_MS * 1000000L;
+        ExecutorService pool = Executors.newFixedThreadPool(FIRST_BATCH);
+        try {
+            while (System.nanoTime() < end) {
+                final List<String> ips = new ArrayList<>();
+                List<Future<Double>> results = new ArrayList<>();
+                for (int i = 0; i < FIRST_BATCH; i++) {
+                    final String ip = "95.141." + random.nextInt(256) + "." + (1 + random.nextInt(254));
+                    ips.add(ip);
+                    results.add(pool.submit(new Callable<Double>() {
+                        @Override
+                        public Double call() {
+                            return dnsQueryMs(ip, FIRST_MAX_MS);
+                        }
+                    }));
+                }
+                String best = null;
+                double bestMs = 0;
+                for (int i = 0; i < FIRST_BATCH; i++) {
+                    Double ms = null;
+                    try {
+                        ms = results.get(i).get();
+                    } catch (Exception ignored) {
+                    }
+                    if (ms != null && ms < FIRST_MAX_MS && (best == null || ms < bestMs)) {
+                        best = ips.get(i);
+                        bestMs = ms;
+                    }
+                }
+                if (best != null) {
+                    prefs.edit().putString(KEY_FIRST, best).apply();
+                    return firstJson(best, bestMs);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        return firstJson(null, 0);
     }
 
     private String runPing(String addressesJson) {
